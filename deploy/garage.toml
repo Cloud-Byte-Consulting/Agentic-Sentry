@@ -1,0 +1,28 @@
+# Single-node Garage config for local dev (docker-compose.yml).
+# See https://garagehq.deuxfleurs.fr/documentation/quick-start/
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+db_engine = "lmdb"
+
+# replication_mode was removed in garage v2; use replication_factor (+ consistency_mode)
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+# ponytail: dev-only secret; override in deploy/truenas/garage.toml for production.
+# Garage requires exactly 32 bytes of hex (64 chars); the previous placeholder was
+# plain text and crashed startup ("Invalid RPC secret key").
+rpc_secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+
+[s3_api]
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+root_domain = ".s3.garage.localhost"
+
+[s3_web]
+bind_addr = "[::]:3902"
+root_domain = ".web.garage.localhost"
+
+[admin]
+bind_addr = "[::]:3903"

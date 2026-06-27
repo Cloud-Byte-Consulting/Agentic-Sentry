@@ -1,0 +1,76 @@
+name: Policy CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "mcp-policies/**"
+      - ".gitea/workflows/**"
+  pull_request:
+    paths:
+      - "mcp-policies/**"
+      - ".gitea/workflows/**"
+
+env:
+  OPA_VERSION: v1.17.1
+
+jobs:
+  validate-and-publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mcp-policies
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OPA
+        # Fail fast + retry instead of hanging: the static binary download can stall
+        # on the self-hosted runner's network, blocking the whole job indefinitely.
+        run: |
+          curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 \
+            -o opa "https://openpolicyagent.org/downloads/${OPA_VERSION}/opa_linux_amd64_static"
+          chmod +x opa && sudo mv opa /usr/local/bin/
+
+      - name: Format check
+        run: opa fmt -d --fail policies/
+
+      - name: Compile check
+        run: opa check --strict policies/
+
+      - name: Unit tests
+        run: opa test policies/ tests/ -v --coverage
+
+      - name: Build bundle
+        run: opa build -b policies/ -o bundle.tar.gz --entrypoint mcp/auth/decision
+
+      - name: Install cloud CLIs (publish only)
+        # Runner image ships none of the cloud CLIs; install all three so the
+        # upload step works against any STORAGE_BACKEND (aws/garage/azure/gcp).
+        # Publishing is opt-in: set repo Actions variable BUNDLE_PUBLISH=true plus
+        # the backend secrets/vars. Without it, CI validates policies only (green).
+        if: ${{ gitea.ref == 'refs/heads/main' && gitea.event_name == 'push' && vars.BUNDLE_PUBLISH == 'true' }}
+        run: |
+          if ! command -v aws >/dev/null 2>&1; then
+            command -v unzip >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y unzip; }
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+            unzip -q awscliv2.zip
+            sudo ./aws/install --update
+          fi
+          command -v az >/dev/null 2>&1 || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
+          if ! command -v gcloud >/dev/null 2>&1; then
+            curl -sSL https://sdk.cloud.google.com | bash -s -- --disable-prompts --install-dir="$HOME"
+            echo "$HOME/google-cloud-sdk/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Upload bundle (publish only)
+        if: ${{ gitea.ref == 'refs/heads/main' && gitea.event_name == 'push' && vars.BUNDLE_PUBLISH == 'true' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.GARAGE_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
+          AWS_ENDPOINT_URL: ${{ vars.GARAGE_S3_PUBLIC_URL }}
+          AWS_REGION: garage
+          BUNDLE_BUCKET: ${{ vars.BUNDLE_BUCKET }}
+          BUNDLE_UPLOAD_OPTIONAL: "true"
+        run: |
+          chmod +x scripts/upload-bundle.sh
+          STORAGE_BACKEND=garage SHA="${{ gitea.sha }}" ./scripts/upload-bundle.sh bundle.tar.gz "${{ gitea.sha }}"

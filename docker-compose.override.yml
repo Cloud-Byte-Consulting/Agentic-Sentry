@@ -1,0 +1,17 @@
+# Local-dev overrides — auto-merged by `docker compose` over docker-compose.yml.
+# Makes the root compose work for a local-only stack:
+#   * OPA loads policy DIRECTLY from the mounted rego (./mcp-policies/policies),
+#     so the gateway enforces immediately — no Garage S3 bundle round-trip.
+#   * Garage's command is corrected: the base `/garage server --single-node
+#     --default-bucket` flags are not valid in garage v2.2.0, so it crash-exits.
+#     Here it runs idle (it only distributes policy bundles in production).
+services:
+  opa:
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - /policies
+
+  garage:
+    command: /garage server

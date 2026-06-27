@@ -1,0 +1,85 @@
+services:
+  garage:
+    image: dxflrs/garage:v2.2.0
+    command: /garage server --single-node --default-bucket
+    environment:
+      GARAGE_DEFAULT_ACCESS_KEY: garage-dev-key
+      GARAGE_DEFAULT_SECRET_KEY: garage-dev-secret-change-me-in-prod
+      GARAGE_DEFAULT_BUCKET: agentic-sentry-policies
+    ports:
+      - "3900:3900"
+    volumes:
+      - ./deploy/garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+
+  opa:
+    image: openpolicyagent/opa:1.17.1
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - --config-file=/config/opa-config.yaml
+    environment:
+      AWS_ACCESS_KEY_ID: garage-dev-key
+      AWS_SECRET_ACCESS_KEY: garage-dev-secret-change-me-in-prod
+      AWS_REGION: garage
+    ports:
+      - "8181:8181"
+    volumes:
+      - ./deploy/opa-config.yaml:/config/opa-config.yaml:ro
+      - ./mcp-policies/policies:/policies:ro
+    depends_on:
+      - garage
+    # ponytail: dev loads policy via Policy API mount; bundle polling when bundle uploaded
+
+  discovery:
+    build:
+      context: ./deploy/discovery
+      dockerfile: Dockerfile
+    image: ${DISCOVERY_IMAGE:-agentic-sentry-discovery-stub}
+    ports:
+      - "3009:3009"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      # No default shipped: set GATEWAY_API_TOKEN in your env/.env before `up`.
+      # When OIDC_PROVIDERS is set, this static token is ignored unless
+      # GATEWAY_ALLOW_STATIC_TOKEN=true (see internal/auth/config.go).
+      GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:?set me}
+      GATEWAY_ALLOW_STATIC_TOKEN: ${GATEWAY_ALLOW_STATIC_TOKEN:-}
+      GATEWAY_ADDR: 0.0.0.0:8080
+      OPA_URL: http://opa:8181/v1/data/mcp/auth/decision
+      GATEWAY_ALLOWED_ORIGINS: http://localhost,http://127.0.0.1
+      ARD_MCP_URL: http://discovery:3009/mcp
+      # OIDC (optional — see deploy/.env.example and docs/authentication-oidc.md)
+      OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      AWS_OIDC_ISSUER: ${AWS_OIDC_ISSUER:-}
+      AWS_OIDC_CLIENT_ID: ${AWS_OIDC_CLIENT_ID:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OKTA_DOMAIN: ${OKTA_DOMAIN:-}
+      OKTA_CLIENT_ID: ${OKTA_CLIENT_ID:-}
+      OKTA_AUTH_SERVER: ${OKTA_AUTH_SERVER:-default}
+      # Entra bootstrap admin API (optional — see docs/entra-testing.md)
+      ENTRA_BOOTSTRAP_ENABLED: ${ENTRA_BOOTSTRAP_ENABLED:-}
+      GATEWAY_ADMIN_TOKEN: ${GATEWAY_ADMIN_TOKEN:-}
+      AZURE_BOOTSTRAP_CLIENT_ID: ${AZURE_BOOTSTRAP_CLIENT_ID:-}
+      AZURE_BOOTSTRAP_CLIENT_SECRET: ${AZURE_BOOTSTRAP_CLIENT_SECRET:-}
+      OPA_BASE_URL: http://opa:8181
+    ports:
+      - "8080:8080"
+    depends_on:
+      - opa
+      - discovery
+
+volumes:
+  garage_meta:
+  garage_data:

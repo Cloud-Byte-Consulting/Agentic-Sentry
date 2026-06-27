@@ -1,0 +1,10 @@
+/bin/
+/gateway
+*.tar.gz
+/.env
+deploy/truenas/.env
+deploy/truenas/opa-config.rendered.yaml
+# Tenant-data OPA overlay holds real Entra group GUIDs — never commit. Copy the
+# .example to data.json and fill in tenant object IDs (see docs/entra-testing.md).
+mcp-policies/tenant-data/**/data.json
+mcp-policies/tenant-data/**/data.yaml

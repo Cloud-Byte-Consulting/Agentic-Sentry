@@ -1,0 +1,106 @@
+# Sample build -> push -> deploy pipeline for Azure DevOps Pipelines.
+# Builds the gateway + discovery-stub images, pushes them to a configurable
+# registry, and deploys to Kubernetes via Kustomize overlays (ADR-0002).
+#
+# OPT-IN, mirroring the BUNDLE_PUBLISH pattern in policy-ci.yml: push + deploy
+# run only when variable DEPLOY_ENABLED == 'true' on main or a v* tag. Otherwise
+# the pipeline just builds the images to validate the Dockerfiles.
+#
+# Prereqs + every var/secret/connection below: docs/deployment-prerequisites.md
+# Image names + tagging:                        docs/container-images.md
+# NOTE: deploy/k8s/ Kustomize manifests are a follow-up (ADR-0002 is Proposed);
+# scripts/k8s-deploy.sh fails loudly if the overlay dir is missing.
+
+trigger:
+  branches:
+    include: [main]
+  tags:
+    include: ["v*"]
+
+pr:
+  branches:
+    include: ["*"]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Variable group (Pipelines -> Library) supplies, by name, NOT real values:
+  #   REGISTRY, REGISTRY_OWNER, DEPLOY_ENABLED, DEPLOY_ENV, KUBECONFIG_DATA (secret)
+  - group: agentic-sentry-deploy
+  # Docker registry service connection name (Project settings -> Service connections).
+  - name: dockerRegistryServiceConnection
+    value: agentic-sentry-registry
+  - name: isPush
+    value: $[and(eq(variables['DEPLOY_ENABLED'], 'true'), or(eq(variables['Build.SourceBranch'], 'refs/heads/main'), startsWith(variables['Build.SourceBranch'], 'refs/tags/')))]
+
+stages:
+  - stage: BuildPush
+    displayName: Build & push images
+    jobs:
+      - job: images
+        steps:
+          - bash: |
+              echo "##vso[task.setvariable variable=shortSha]$(git rev-parse --short HEAD)"
+              SEMVER="$(git rev-parse --short HEAD)"
+              case "$(Build.SourceBranch)" in
+                refs/tags/*) SEMVER="${BUILD_SOURCEBRANCH#refs/tags/}" ;;
+              esac
+              echo "##vso[task.setvariable variable=semverTag]$SEMVER"
+            displayName: Compute tags
+
+          # Validation build (always): proves both Dockerfiles build, no creds/push.
+          - bash: |
+              docker build -t agentic-sentry-gateway:validate -f Dockerfile .
+              docker build -t agentic-sentry-discovery-stub:validate -f deploy/discovery/Dockerfile deploy/discovery
+            displayName: Build images (validate)
+            condition: ne(variables.isPush, 'True')
+
+          - task: Docker@2
+            displayName: Build & push gateway
+            condition: eq(variables.isPush, 'True')
+            inputs:
+              command: buildAndPush
+              containerRegistry: $(dockerRegistryServiceConnection)
+              repository: $(REGISTRY_OWNER)/agentic-sentry-gateway
+              dockerfile: Dockerfile
+              buildContext: .
+              tags: |
+                $(shortSha)
+                latest
+                $(semverTag)
+
+          - task: Docker@2
+            displayName: Build & push discovery stub
+            condition: eq(variables.isPush, 'True')
+            inputs:
+              command: buildAndPush
+              containerRegistry: $(dockerRegistryServiceConnection)
+              repository: $(REGISTRY_OWNER)/agentic-sentry-discovery-stub
+              dockerfile: deploy/discovery/Dockerfile
+              buildContext: deploy/discovery
+              tags: |
+                $(shortSha)
+                latest
+                $(semverTag)
+
+  - stage: Deploy
+    displayName: Deploy to Kubernetes
+    dependsOn: BuildPush
+    condition: and(succeeded(), eq(variables.isPush, 'True'))
+    jobs:
+      - job: deploy
+        steps:
+          - bash: |
+              set -eu
+              curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+              curl -fsSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s -- /usr/local/bin
+              chmod +x /usr/local/bin/kubectl scripts/k8s-deploy.sh
+              SHA="$(git rev-parse --short HEAD)" ./scripts/k8s-deploy.sh
+            displayName: kubectl apply -k
+            env:
+              REGISTRY: $(REGISTRY)
+              REGISTRY_OWNER: $(REGISTRY_OWNER)
+              DEPLOY_ENV: $(DEPLOY_ENV)
+              # KUBECONFIG_DATA is a secret variable: must be mapped to env explicitly.
+              KUBECONFIG_DATA: $(KUBECONFIG_DATA)

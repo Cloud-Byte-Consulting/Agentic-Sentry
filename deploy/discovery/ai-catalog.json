@@ -1,0 +1,35 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "Cloud-Byte-Consulting Verified Tools",
+    "identifier": "did:web:cloud-byte-consulting"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:cbc:gateway:sentry",
+      "displayName": "Agentic Sentry MCP Gateway",
+      "type": "application/mcp-server-card+json",
+      "url": "http://gateway:8080/mcp",
+      "capabilities": ["authorization", "oidc", "opa-policy"],
+      "description": "OIDC + OPA authorization chokepoint that gates every tools/call.",
+      "representativeQueries": [
+        "authorize a tool call",
+        "policy gateway for MCP",
+        "secure proxy with role-based access"
+      ]
+    },
+    {
+      "identifier": "urn:air:cbc:server:resource-discovery",
+      "displayName": "ARD Discovery",
+      "type": "application/mcp-server-card+json",
+      "url": "http://discovery:3009/mcp",
+      "capabilities": ["search", "list_agents", "get_catalog"],
+      "description": "Catalog/search backend that advertises the tools you have verified.",
+      "representativeQueries": [
+        "find a verified tool",
+        "search the catalog",
+        "what agents are available"
+      ]
+    }
+  ]
+}

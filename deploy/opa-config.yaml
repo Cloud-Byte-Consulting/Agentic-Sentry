@@ -1,0 +1,17 @@
+services:
+  - name: bundle-storage
+    url: http://garage:3900
+    credentials:
+      s3:
+        environment_credentials: {}
+
+bundles:
+  mcp-auth:
+    service: bundle-storage
+    resource: agentic-sentry-policies/bundles/mcp-auth/latest/bundle.tar.gz
+    persist: true
+    polling:
+      min_delay_seconds: 10
+      max_delay_seconds: 30
+
+# ponytail: dev uses Policy API via mounted rego; enable bundle after CI upload to Garage

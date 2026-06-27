@@ -1,0 +1,84 @@
+# TrueNAS / tailnet production stack.
+# Usage (from repo root):
+#   cp deploy/truenas/.env.example deploy/truenas/.env   # edit secrets
+#   ./deploy/truenas/render-opa-config.sh
+#   docker compose -f deploy/truenas/docker-compose.yml --env-file deploy/truenas/.env up -d --build
+#
+# Optional bundled Garage (if you do not run Garage elsewhere):
+#   docker compose -f deploy/truenas/docker-compose.yml --profile bundled-garage ...
+
+services:
+  garage:
+    profiles: [bundled-garage]
+    image: dxflrs/garage:v2.2.0
+    command: /garage server --single-node --default-bucket
+    environment:
+      GARAGE_DEFAULT_ACCESS_KEY: ${GARAGE_ACCESS_KEY}
+      GARAGE_DEFAULT_SECRET_KEY: ${GARAGE_SECRET_KEY}
+      GARAGE_DEFAULT_BUCKET: ${BUNDLE_BUCKET}
+    ports:
+      - "${GARAGE_S3_PORT:-3900}:3900"
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    restart: unless-stopped
+
+  opa:
+    image: openpolicyagent/opa:1.17.1
+    command:
+      - run
+      - --server
+      - --addr=0.0.0.0:8181
+      - --config-file=/config/opa-config.yaml
+    environment:
+      AWS_ACCESS_KEY_ID: ${OPA_AWS_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${OPA_AWS_SECRET_ACCESS_KEY}
+      AWS_REGION: ${AWS_REGION:-garage}
+    volumes:
+      - ./opa-config.rendered.yaml:/config/opa-config.yaml:ro
+    # ponytail: no host ports — gateway-only exposure on tailnet
+    restart: unless-stopped
+
+  discovery:
+    build:
+      context: ../discovery
+      dockerfile: Dockerfile
+    image: ${DISCOVERY_IMAGE:-agentic-sentry-discovery-stub}
+    ports:
+      - "${DISCOVERY_PORT:-3009}:3009"
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    environment:
+      GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:-}
+      GATEWAY_ALLOW_STATIC_TOKEN: ${GATEWAY_ALLOW_STATIC_TOKEN:-}
+      GATEWAY_ADDR: 0.0.0.0:${GATEWAY_PORT:-8080}
+      OPA_URL: http://opa:8181/v1/data/mcp/auth/decision
+      GATEWAY_ALLOWED_ORIGINS: ${GATEWAY_ALLOWED_ORIGINS:-}
+      ARD_MCP_URL: ${ARD_MCP_URL:-http://discovery:3009/mcp}
+      OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      AWS_OIDC_ISSUER: ${AWS_OIDC_ISSUER:-}
+      AWS_OIDC_CLIENT_ID: ${AWS_OIDC_CLIENT_ID:-}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OKTA_DOMAIN: ${OKTA_DOMAIN:-}
+      OKTA_CLIENT_ID: ${OKTA_CLIENT_ID:-}
+      OKTA_AUTH_SERVER: ${OKTA_AUTH_SERVER:-default}
+    ports:
+      - "${GATEWAY_PORT:-8080}:${GATEWAY_PORT:-8080}"
+    depends_on:
+      - opa
+      - discovery
+    restart: unless-stopped
+
+volumes:
+  garage_meta:
+  garage_data:

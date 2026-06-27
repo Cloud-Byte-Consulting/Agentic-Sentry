@@ -1,0 +1,77 @@
+# Sample build -> push -> deploy pipeline for GitLab CI/CD.
+# Builds the gateway + discovery-stub images, pushes them to a configurable
+# registry, and deploys to Kubernetes via Kustomize overlays (ADR-0002).
+#
+# OPT-IN, mirroring the BUNDLE_PUBLISH pattern in policy-ci.yml: the push + deploy
+# jobs run only when CI/CD variable DEPLOY_ENABLED == "true" on the default branch
+# or a tag. The build job always runs (validates the Dockerfiles, no creds needed).
+#
+# Prereqs + every variable below: docs/deployment-prerequisites.md
+# Image names + tagging:           docs/container-images.md
+# NOTE: deploy/k8s/ Kustomize manifests are a follow-up (ADR-0002 is Proposed);
+# scripts/k8s-deploy.sh fails loudly if the overlay dir is missing.
+
+stages: [build, push, deploy]
+
+variables:
+  # Defaults point at the project's built-in GitLab Container Registry; override
+  # REGISTRY/REGISTRY_OWNER and set REGISTRY_USERNAME/REGISTRY_PASSWORD (or rely on
+  # the built-in CI_REGISTRY_USER/CI_REGISTRY_PASSWORD) for any other registry.
+  REGISTRY: $CI_REGISTRY
+  REGISTRY_OWNER: $CI_PROJECT_PATH
+  REGISTRY_USERNAME: $CI_REGISTRY_USER
+  REGISTRY_PASSWORD: $CI_REGISTRY_PASSWORD
+
+# Validate both Dockerfiles on every pipeline (no push, no credentials).
+build:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  script:
+    - docker build -t agentic-sentry-gateway:validate -f Dockerfile .
+    - docker build -t agentic-sentry-discovery-stub:validate -f deploy/discovery/Dockerfile deploy/discovery
+
+# Build + push both images with Kaniko (rootless, no privileged dind).
+push:
+  stage: push
+  image:
+    name: gcr.io/kaniko-project/executor:debug
+    entrypoint: [""]
+  rules:
+    - if: '$DEPLOY_ENABLED == "true" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG)'
+  before_script:
+    - |
+      AUTH=$(printf '%s:%s' "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      mkdir -p /kaniko/.docker
+      printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" "$AUTH" > /kaniko/.docker/config.json
+  script:
+    - |
+      semver_arg=""
+      [ -n "$CI_COMMIT_TAG" ] && semver_arg="--destination ${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-gateway:${CI_COMMIT_TAG}"
+      /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "$CI_PROJECT_DIR/Dockerfile" \
+        --destination "${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-gateway:${CI_COMMIT_SHORT_SHA}" \
+        --destination "${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-gateway:latest" $semver_arg
+    - |
+      semver_arg=""
+      [ -n "$CI_COMMIT_TAG" ] && semver_arg="--destination ${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-discovery-stub:${CI_COMMIT_TAG}"
+      /kaniko/executor --context "$CI_PROJECT_DIR/deploy/discovery" --dockerfile "$CI_PROJECT_DIR/deploy/discovery/Dockerfile" \
+        --destination "${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-discovery-stub:${CI_COMMIT_SHORT_SHA}" \
+        --destination "${REGISTRY}/${REGISTRY_OWNER}/agentic-sentry-discovery-stub:latest" $semver_arg
+
+# Pin the pushed tags into the Kustomize overlay and apply.
+deploy:
+  stage: deploy
+  image: alpine:3.20
+  rules:
+    - if: '$DEPLOY_ENABLED == "true" && ($CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG)'
+  environment:
+    name: $DEPLOY_ENV
+  variables:
+    SHA: $CI_COMMIT_SHORT_SHA
+  before_script:
+    - apk add --no-cache curl bash
+    - curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+    - curl -fsSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s -- /usr/local/bin
+    - chmod +x /usr/local/bin/kubectl scripts/k8s-deploy.sh
+  script:
+    - ./scripts/k8s-deploy.sh

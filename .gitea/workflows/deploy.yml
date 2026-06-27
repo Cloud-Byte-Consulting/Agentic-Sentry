@@ -1,0 +1,82 @@
+# Sample build -> push -> deploy pipeline for Gitea Actions.
+# Builds the gateway + discovery-stub images, pushes them to a configurable
+# registry, and deploys to Kubernetes via Kustomize overlays (ADR-0002).
+#
+# OPT-IN, mirroring the BUNDLE_PUBLISH pattern in policy-ci.yml: nothing is
+# pushed or deployed unless repo Actions variable DEPLOY_ENABLED == 'true' AND
+# the run is on main or a v* tag. Otherwise the job only builds the images to
+# validate the Dockerfiles (green, no credentials required).
+#
+# Prereqs + every var/secret below: docs/deployment-prerequisites.md
+# Image names + tagging:             docs/container-images.md
+# NOTE: deploy/k8s/ Kustomize manifests are a follow-up (ADR-0002 is Proposed);
+# scripts/k8s-deploy.sh fails loudly if the overlay dir is missing.
+name: Build & Deploy
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  REGISTRY_OWNER: ${{ vars.REGISTRY_OWNER }}
+
+jobs:
+  build-push-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute tags
+        id: meta
+        run: |
+          echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          ref="${{ gitea.ref }}"
+          case "$ref" in
+            refs/tags/*) echo "semver=${ref#refs/tags/}" >> "$GITHUB_OUTPUT" ;;
+            *)           echo "semver=" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Build images
+        run: |
+          docker build -t "agentic-sentry-gateway:${{ steps.meta.outputs.sha }}" -f Dockerfile .
+          docker build -t "agentic-sentry-discovery-stub:${{ steps.meta.outputs.sha }}" \
+            -f deploy/discovery/Dockerfile deploy/discovery
+
+      # --- Everything below is opt-in: DEPLOY_ENABLED=true on main/tag only ---
+      - name: Registry login (push only)
+        if: ${{ vars.DEPLOY_ENABLED == 'true' && (gitea.ref == 'refs/heads/main' || startsWith(gitea.ref, 'refs/tags/')) }}
+        run: echo "${{ secrets.REGISTRY_PASSWORD }}" | docker login "$REGISTRY" -u "${{ secrets.REGISTRY_USERNAME }}" --password-stdin
+
+      - name: Push images (push only)
+        if: ${{ vars.DEPLOY_ENABLED == 'true' && (gitea.ref == 'refs/heads/main' || startsWith(gitea.ref, 'refs/tags/')) }}
+        env:
+          SHA: ${{ steps.meta.outputs.sha }}
+          SEMVER: ${{ steps.meta.outputs.semver }}
+        run: |
+          for img in agentic-sentry-gateway agentic-sentry-discovery-stub; do
+            for tag in "$SHA" latest; do
+              remote="${REGISTRY}/${REGISTRY_OWNER}/${img}:${tag}"
+              docker tag "${img}:${SHA}" "$remote"
+              docker push "$remote"
+            done
+            if [ -n "$SEMVER" ]; then
+              remote="${REGISTRY}/${REGISTRY_OWNER}/${img}:${SEMVER}"
+              docker tag "${img}:${SHA}" "$remote"
+              docker push "$remote"
+            fi
+          done
+
+      - name: Deploy to Kubernetes (deploy only)
+        if: ${{ vars.DEPLOY_ENABLED == 'true' && (gitea.ref == 'refs/heads/main' || startsWith(gitea.ref, 'refs/tags/')) }}
+        env:
+          DEPLOY_ENV: ${{ vars.DEPLOY_ENV }}
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG_DATA }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          curl -fsSL -o /usr/local/bin/kubectl "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          curl -fsSL "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s -- /usr/local/bin
+          chmod +x /usr/local/bin/kubectl scripts/k8s-deploy.sh
+          ./scripts/k8s-deploy.sh

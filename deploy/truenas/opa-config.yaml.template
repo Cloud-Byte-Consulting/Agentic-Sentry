@@ -1,0 +1,15 @@
+services:
+  - name: bundle-storage
+    url: http://GARAGE_S3_ENDPOINT
+    credentials:
+      s3:
+        environment_credentials: {}
+
+bundles:
+  mcp-auth:
+    service: bundle-storage
+    resource: BUNDLE_BUCKET/bundles/mcp-auth/latest/bundle.tar.gz
+    persist: true
+    polling:
+      min_delay_seconds: 10
+      max_delay_seconds: 30
