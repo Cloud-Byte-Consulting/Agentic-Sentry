@@ -2,6 +2,14 @@
 
 **Agentic Sentry** is a secure MCP (Model Context Protocol) gateway that enforces tool-call authorization via **Open Policy Agent (OPA)**. v1 uses **Streamable HTTP** with **OIDC JWT** or static bearer token auth.
 
+## Part of the Governed Agentic Platform
+
+Agentic Sentry is the **MCP policy gateway** of the Open Engine platform — OIDC + OPA on every `tools/call`, with a tri-state decision: allow / deny / require_approval. It enforces the **same `mcp_auth.rego` bundle** that governs the native plane, so MCP and native tool calls share one policy.
+
+* Start with [the platform getting-started guide](https://github.com/Cloud-Byte-Consulting/agentic-harness/blob/main/GETTING_STARTED.md).
+* [omnigent](https://github.com/Cloud-Byte-Consulting/omnigent) — the engine; its `opa_delegate` queries the same `mcp_auth.rego` bundle on the native enforcement plane.
+* [agentic-harness](https://github.com/Cloud-Byte-Consulting/agentic-harness) — the hub; `experiments/cl09-real-policy` proves this gateway's real policy through agentgateway extAuthz → OPA.
+
 ---
 
 ## Key Resources
