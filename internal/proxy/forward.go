@@ -39,6 +39,28 @@ func ForwardToolsCall(client *http.Client, backendURL string, body []byte, sessi
 	return out, resp.StatusCode, nil
 }
 
+// ForwardToolsList queries a backend's tools/list and returns its tool objects (raw
+// maps) so the gateway can aggregate + namespace them across registered backends.
+func ForwardToolsList(client *http.Client, backendURL, sessionID string) ([]map[string]any, error) {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "tools-list", "method": "tools/list"})
+	out, status, err := ForwardToolsCall(client, backendURL, body, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if status >= 400 {
+		return nil, fmt.Errorf("backend tools/list status %d", status)
+	}
+	var parsed struct {
+		Result struct {
+			Tools []map[string]any `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, err
+	}
+	return parsed.Result.Tools, nil
+}
+
 // ParseToolsCallResponse unmarshals a JSON-RPC response from the upstream MCP server.
 func ParseToolsCallResponse(body []byte) (json.RawMessage, *jsonRPCError, error) {
 	var parsed struct {

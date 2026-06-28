@@ -21,6 +21,10 @@ import (
 
 const defaultOPAURL = "http://127.0.0.1:8181/v1/data/mcp/auth/decision"
 
+// sseSlots bounds concurrent GET /mcp event-streams (authenticated availability
+// hardening). ponytail: fixed cap; make it env-tunable if a deployment needs more.
+var sseSlots = make(chan struct{}, 256)
+
 type jsonRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
@@ -79,6 +83,8 @@ func main() {
 	} else {
 		log.Print("static token auth (GATEWAY_API_TOKEN)")
 	}
+	proxy.LoadRegistry()
+	log.Printf("backend registry: %d server(s)", len(proxy.Backends()))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -88,9 +94,8 @@ func main() {
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
 		handleMCP(w, r, authenticator)
 	})
-	// ponytail: v1 JSON-only; no GET/SSE stream yet
-	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "SSE not implemented in v1", http.StatusMethodNotAllowed)
+	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, r *http.Request) {
+		handleMCPStream(w, r, authenticator)
 	})
 
 	adminHandler, err := admin.NewHandler()
@@ -102,8 +107,16 @@ func main() {
 		log.Print("entra bootstrap admin API enabled")
 	}
 
+	// No WriteTimeout (it would cut the long-lived GET /mcp SSE stream); ReadHeaderTimeout
+	// closes slow-loris header attacks, IdleTimeout reaps idle keep-alives.
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	log.Printf("gateway listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
@@ -178,7 +191,7 @@ func dispatch(req jsonRPCRequest, sessionID string, subject *auth.Subject) (json
 			ID:      req.ID,
 			Result: map[string]any{
 				"protocolVersion": "2025-03-26",
-				"capabilities":    map[string]any{},
+				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo": map[string]string{
 					"name":    "agentic-sentry",
 					"version": "0.1.0",
@@ -186,13 +199,7 @@ func dispatch(req jsonRPCRequest, sessionID string, subject *auth.Subject) (json
 			},
 		}, http.StatusOK
 	case "tools/list":
-		return jsonRPCResponse{
-			JSONRPC: "2.0",
-			ID:      req.ID,
-			Result: map[string]any{
-				"tools": []any{},
-			},
-		}, http.StatusOK
+		return handleToolsList(req, sessionID)
 	case "tools/call":
 		return handleToolsCall(req, sessionID, subject)
 	default:
@@ -215,6 +222,10 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 	}
 
 	serverName, toolName := splitToolName(params.Name)
+	// Canonicalize at the trust boundary so the identity OPA authorizes is EXACTLY the
+	// identity we route to (BackendURL/lookup lowercases) — otherwise "GitHub" is
+	// authorized while "github" is routed, and a case-sensitive denylist rule is evaded.
+	serverName = strings.ToLower(strings.TrimSpace(serverName))
 	allowed, reason, err := queryOPA(serverName, toolName, params.Arguments, subject, sessionID)
 	subjectID := ""
 	if subject != nil {
@@ -256,11 +267,21 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 		}, http.StatusOK
 	}
 
+	// Strip the "<server>." namespace from the forwarded tool name: the backend knows
+	// it as <tool>, not <server>.<tool> (which the gateway added in tools/list). Other
+	// params fields (e.g. arguments) are preserved.
+	var fwdParams map[string]any
+	_ = json.Unmarshal(req.Params, &fwdParams)
+	if fwdParams == nil {
+		fwdParams = map[string]any{}
+	}
+	fwdParams["name"] = toolName
+	strippedParams, _ := json.Marshal(fwdParams)
 	forwardBody, _ := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
 		ID:      req.ID,
 		Method:  "tools/call",
-		Params:  req.Params,
+		Params:  strippedParams,
 	})
 	out, status, err := proxy.ForwardToolsCall(nil, backendURL, forwardBody, sessionID)
 	if err != nil {
@@ -286,6 +307,86 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 	upstream.JSONRPC = "2.0"
 	upstream.ID = req.ID
 	return upstream, http.StatusOK
+}
+
+// handleToolsList aggregates tools/list across every registered backend, namespacing
+// each tool as "<server>.<tool>" so a follow-up tools/call routes back to its backend.
+// ponytail: surfaces the registered CATALOG un-policy-filtered — per-call OPA in
+// handleToolsCall is the authorization gate (ADR-0002 Layer 2). A down backend is
+// skipped (logged), never fatal, so one bad server can't blank the whole catalog.
+func handleToolsList(req jsonRPCRequest, sessionID string) (jsonRPCResponse, int) {
+	tools := []any{}
+	for _, b := range proxy.Backends() {
+		bt, err := proxy.ForwardToolsList(nil, strings.TrimSuffix(b.URL, "/")+"/mcp", sessionID)
+		if err != nil {
+			log.Printf("tools/list: backend %q unavailable: %v", b.Name, err)
+			continue
+		}
+		for _, t := range bt {
+			if n, ok := t["name"].(string); ok {
+				t["name"] = b.Name + "." + n
+			}
+			tools = append(tools, t)
+		}
+	}
+	return jsonRPCResponse{
+		JSONRPC: "2.0",
+		ID:      req.ID,
+		Result:  map[string]any{"tools": tools},
+	}, http.StatusOK
+}
+
+// handleMCPStream serves the MCP Streamable-HTTP server→client channel (GET /mcp,
+// text/event-stream). The gateway has no unsolicited server messages, so the stream is
+// an authenticated keep-alive that stays open until the client disconnects — this is
+// what lets Streamable-HTTP clients (Cursor / Gemini / Claude) establish a session
+// instead of treating a 405 as a broken server.
+func handleMCPStream(w http.ResponseWriter, r *http.Request, authenticator *auth.Authenticator) {
+	if _, ok := authenticator.Authenticate(r); !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !checkOrigin(r) {
+		http.Error(w, "forbidden origin", http.StatusForbidden)
+		return
+	}
+	// Bound concurrent long-lived streams (authenticated availability hardening).
+	select {
+	case sseSlots <- struct{}{}:
+		defer func() { <-sseSlots }()
+	default:
+		http.Error(w, "too many streams", http.StatusServiceUnavailable)
+		return
+	}
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	// Per-write deadline so a stalled / slow reader can't pin this goroutine forever
+	// (the keepalive write would otherwise block once the OS send buffer fills).
+	write := func(s string) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := io.WriteString(w, s); err != nil {
+			return false
+		}
+		return rc.Flush() == nil
+	}
+	if !write(": connected\n\n") {
+		return
+	}
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if !write(": ping\n\n") {
+				return
+			}
+		}
+	}
 }
 
 func queryOPA(serverName, toolName string, args map[string]any, subject *auth.Subject, sessionID string) (bool, string, error) {
