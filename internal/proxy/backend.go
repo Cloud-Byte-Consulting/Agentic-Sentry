@@ -32,8 +32,13 @@ func envOr(key, fallback string) string {
 }
 
 // BackendURL returns the full MCP endpoint for serverName or an error when unset.
+// The config-driven registry (LoadRegistry) is consulted first; ResolveBackend is the
+// env-var / back-compat fallback (the generic MCP_BACKEND_URL and ARD default).
 func BackendURL(serverName string) (string, error) {
-	base := ResolveBackend(serverName)
+	base, ok := lookup(serverName)
+	if !ok {
+		base = ResolveBackend(serverName)
+	}
 	if base == "" {
 		return "", fmt.Errorf("no backend configured for server %q", serverName)
 	}
