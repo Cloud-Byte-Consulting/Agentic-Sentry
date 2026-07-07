@@ -112,6 +112,94 @@ func TestHandleToolsCall_EmitsAuthzDecisionLog(t *testing.T) {
 	}
 }
 
+func TestHandleToolsCall_TristateHTTP428(t *testing.T) {
+	// GATEWAY_TRISTATE_HTTP=true: require_approval surfaces as HTTP 428 with a
+	// distinct JSON-RPC code; the call is NOT forwarded (fail-closed signal to
+	// an ASK-capable client).
+	opa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"verdict":"require_approval","reason":"Approval required (scenario policy)"}}`))
+	}))
+	defer opa.Close()
+
+	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("OPA_URL", opa.URL)
+	t.Setenv("GATEWAY_TRISTATE_HTTP", "true")
+	t.Setenv("OE_AUDIT_LOG", logPath)
+
+	params, _ := json.Marshal(toolsCallParams{Name: "member-assistant.get_member_account", Arguments: map[string]any{}})
+	req := jsonRPCRequest{JSONRPC: "2.0", ID: json.RawMessage(`3`), Method: "tools/call", Params: params}
+	resp, status := handleToolsCall(req, "sess-428", nil)
+	if status != http.StatusPreconditionRequired || resp.Error == nil || resp.Error.Code != -32004 {
+		t.Fatalf("expected 428/-32004, got status=%d resp=%+v", status, resp)
+	}
+
+	// The decision log records the true verdict, not a collapse.
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var line decisionLogLine
+	if err := json.Unmarshal(bytes.TrimSpace(data), &line); err != nil {
+		t.Fatalf("audit line not parseable JSON: %v (%q)", err, data)
+	}
+	if line.Verdict != "require_approval" {
+		t.Errorf("verdict = %q, want require_approval", line.Verdict)
+	}
+}
+
+func TestHandleToolsCall_TristateHTTP403(t *testing.T) {
+	opa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"verdict":"deny","reason":"Denied by scenario token floor (deny_tokens)"}}`))
+	}))
+	defer opa.Close()
+
+	t.Setenv("OPA_URL", opa.URL)
+	t.Setenv("GATEWAY_TRISTATE_HTTP", "true")
+
+	params, _ := json.Marshal(toolsCallParams{Name: "member-assistant.transfer_funds", Arguments: map[string]any{}})
+	req := jsonRPCRequest{JSONRPC: "2.0", ID: json.RawMessage(`4`), Method: "tools/call", Params: params}
+	resp, status := handleToolsCall(req, "sess-403", nil)
+	if status != http.StatusForbidden || resp.Error == nil || resp.Error.Code != -32001 {
+		t.Fatalf("expected 403/-32001, got status=%d resp=%+v", status, resp)
+	}
+}
+
+func TestHandleToolsCall_LegacyCollapseWithoutTristate(t *testing.T) {
+	// Env unset: require_approval collapses to deny at HTTP 200 (legacy shape),
+	// and the log records the collapsed verdict the gateway actually enforced.
+	opa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"verdict":"require_approval","reason":"ask"}}`))
+	}))
+	defer opa.Close()
+
+	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("OPA_URL", opa.URL)
+	t.Setenv("GATEWAY_TRISTATE_HTTP", "")
+	t.Setenv("OE_AUDIT_LOG", logPath)
+
+	params, _ := json.Marshal(toolsCallParams{Name: "member-assistant.get_member_account", Arguments: map[string]any{}})
+	req := jsonRPCRequest{JSONRPC: "2.0", ID: json.RawMessage(`5`), Method: "tools/call", Params: params}
+	resp, status := handleToolsCall(req, "sess-legacy", nil)
+	if status != http.StatusOK || resp.Error == nil || resp.Error.Code != -32001 {
+		t.Fatalf("expected legacy 200/-32001, got status=%d resp=%+v", status, resp)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var line decisionLogLine
+	if err := json.Unmarshal(bytes.TrimSpace(data), &line); err != nil {
+		t.Fatalf("audit line not parseable JSON: %v (%q)", err, data)
+	}
+	if line.Verdict != "deny" {
+		t.Errorf("verdict = %q, want deny (legacy collapse)", line.Verdict)
+	}
+}
+
 func TestEmitDecisionLog_NoEnvNoFile(t *testing.T) {
 	// OE_AUDIT_LOG unset => opt-in, emit nothing (zero behavior change).
 	t.Setenv("OE_AUDIT_LOG", "")

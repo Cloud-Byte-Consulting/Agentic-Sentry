@@ -226,7 +226,7 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 	// identity we route to (BackendURL/lookup lowercases) — otherwise "GitHub" is
 	// authorized while "github" is routed, and a case-sensitive denylist rule is evaded.
 	serverName = strings.ToLower(strings.TrimSpace(serverName))
-	allowed, reason, err := queryOPA(serverName, toolName, params.Arguments, subject, sessionID)
+	verdict, reason, err := queryOPA(serverName, toolName, params.Arguments, subject, sessionID)
 	subjectID := ""
 	if subject != nil {
 		subjectID = subject.SubjectID
@@ -239,23 +239,37 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: -32000, Message: reason},
-		}, http.StatusOK
+		}, denyStatus()
+	}
+	// Tri-state HTTP surface (opt-in via GATEWAY_TRISTATE_HTTP=true):
+	// require_approval surfaces as HTTP 428 (Precondition Required) — the call
+	// is still NOT executed (fail-closed); 428 signals an ASK-capable client
+	// (an Omnigent-mediated session) to park the action and resolve it through
+	// the human gate. deny surfaces as HTTP 403. Default (env unset) keeps the
+	// legacy behavior: require_approval collapses to deny and every verdict is
+	// carried in a JSON-RPC error at HTTP 200 — no human channel at the bare
+	// gateway (plan risk 8).
+	if verdict == "require_approval" && !tristateHTTP() {
+		verdict = "deny"
 	}
 	// Audit correlation (plane="mcp"): record the rendered verdict keyed by the
-	// MCP-Session-Id + Entra subject so the read-side join can correlate this
-	// tools/call. The gateway collapses require_approval → deny (fail-closed,
-	// queryOPA), so the logged verdict is the bool the gateway actually enforced.
-	verdict := "deny"
-	if allowed {
-		verdict = "allow"
-	}
+	// MCP-Session-Id + subject so the read-side join can correlate this
+	// tools/call. The logged verdict is what the gateway actually enforced
+	// (post-collapse when tri-state HTTP is off).
 	emitDecisionLog("mcp", sessionID, subjectID, serverName, toolName, verdict, reason)
-	if !allowed {
+	switch verdict {
+	case "require_approval":
+		return jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &jsonRPCError{Code: -32004, Message: reason},
+		}, http.StatusPreconditionRequired
+	case "deny":
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &jsonRPCError{Code: -32001, Message: reason},
-		}, http.StatusOK
+		}, denyStatus()
 	}
 
 	backendURL, err := proxy.BackendURL(serverName)
@@ -389,7 +403,9 @@ func handleMCPStream(w http.ResponseWriter, r *http.Request, authenticator *auth
 	}
 }
 
-func queryOPA(serverName, toolName string, args map[string]any, subject *auth.Subject, sessionID string) (bool, string, error) {
+// queryOPA returns the policy verdict ("allow" | "deny" | "require_approval"),
+// the policy reason, and any transport error (which the caller must fail closed).
+func queryOPA(serverName, toolName string, args map[string]any, subject *auth.Subject, sessionID string) (string, string, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
@@ -413,34 +429,52 @@ func queryOPA(serverName, toolName string, args map[string]any, subject *auth.Su
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Post(envOr("OPA_URL", defaultOPAURL), "application/json", bytes.NewReader(body))
 	if err != nil {
-		return false, "Policy Engine unreachable", err
+		return "deny", "Policy Engine unreachable", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return false, "OPA server error", fmt.Errorf("opa status %d", resp.StatusCode)
+		return "deny", "OPA server error", fmt.Errorf("opa status %d", resp.StatusCode)
 	}
 
 	var parsed struct {
 		Result opaDecision `json:"result"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return false, "OPA server error", err
+		return "deny", "OPA server error", err
 	}
 
 	// Tri-state verdict supersedes the legacy boolean when present (staged
 	// migration, plan risk 10 — bundles emit both fields during cutover).
-	// require_approval has no human channel at the bare MCP gateway, so it FAILS
-	// CLOSED (deny) here: only an Omnigent-mediated session can render the ASK
-	// (plan risk 8). A bundle without a verdict field falls back to `allow`.
+	// queryOPA reports the verdict verbatim; the caller decides how
+	// require_approval is rendered (HTTP 428 when GATEWAY_TRISTATE_HTTP=true,
+	// legacy collapse-to-deny otherwise — plan risk 8). A bundle without a
+	// verdict field falls back to the legacy boolean.
 	switch parsed.Result.Verdict {
-	case "allow":
-		return true, parsed.Result.Reason, nil
-	case "deny", "require_approval":
-		return false, parsed.Result.Reason, nil
+	case "allow", "deny", "require_approval":
+		return parsed.Result.Verdict, parsed.Result.Reason, nil
 	default:
-		return parsed.Result.Allow, parsed.Result.Reason, nil
+		if parsed.Result.Allow {
+			return "allow", parsed.Result.Reason, nil
+		}
+		return "deny", parsed.Result.Reason, nil
 	}
+}
+
+// tristateHTTP reports whether the gateway surfaces the tri-state verdict as
+// HTTP statuses (allow=200 / require_approval=428 / deny=403) instead of the
+// legacy JSON-RPC-error-at-200 shape. Opt-in: GATEWAY_TRISTATE_HTTP=true.
+func tristateHTTP() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("GATEWAY_TRISTATE_HTTP")), "true")
+}
+
+// denyStatus is the HTTP status carrying a deny (or fail-closed error):
+// 403 under tri-state HTTP, legacy 200 otherwise.
+func denyStatus() int {
+	if tristateHTTP() {
+		return http.StatusForbidden
+	}
+	return http.StatusOK
 }
 
 func splitToolName(name string) (serverName, toolName string) {
