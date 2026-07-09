@@ -1,76 +1,65 @@
-name: Policy CI
+name: Canonical Policy Consumer CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "codex/**"]
     paths:
-      - "mcp-policies/**"
-      - ".gitea/workflows/**"
+      - "agentos-policy.lock"
+      - "scripts/verify-agentos-policy-pin.sh"
+      - "docker-compose.yml"
+      - ".gitea/workflows/policy-ci.yml"
   pull_request:
     paths:
-      - "mcp-policies/**"
-      - ".gitea/workflows/**"
+      - "agentos-policy.lock"
+      - "scripts/verify-agentos-policy-pin.sh"
+      - "docker-compose.yml"
+      - ".gitea/workflows/policy-ci.yml"
 
 env:
   OPA_VERSION: v1.17.1
 
 jobs:
-  validate-and-publish:
+  verify-pinned-consumer:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: mcp-policies
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Install OPA
-        # Fail fast + retry instead of hanging: the static binary download can stall
-        # on the self-hosted runner's network, blocking the whole job indefinitely.
+      - name: Check out locked agentos-policy from the Gitea mirror
+        env:
+          DEPLOY_KEY: ${{ secrets.AGENTOS_POLICY_READ_KEY }}
+        run: |
+          revision=$(sed -n 's/^revision=//p' agentos-policy.lock)
+          test -n "$revision"
+          test -n "$DEPLOY_KEY"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -p 30009 truenas-scale-1.tail5a208d.ts.net \
+            > ~/.ssh/known_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/known_hosts -E sha256 | awk '{print $2}')
+          test "$fingerprint" = \
+            "SHA256:m9N7Y6GIG3KqOleZE3pvY+hj+xs/v3JMm0QZkf1jixE"
+          git clone --filter=blob:none --no-checkout \
+            "ssh://git@truenas-scale-1.tail5a208d.ts.net:30009/Cloud-Byte-Consulting/agentos-policy.git" \
+            ../agentos-policy
+          git -C ../agentos-policy checkout --detach "$revision"
+
+      - name: Verify revision and policy digest
+        run: sh scripts/verify-agentos-policy-pin.sh ../agentos-policy
+
+      - name: Install pinned OPA
         run: |
           curl -fsSL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 \
-            -o opa "https://openpolicyagent.org/downloads/${OPA_VERSION}/opa_linux_amd64_static"
-          chmod +x opa && sudo mv opa /usr/local/bin/
+            -o /usr/local/bin/opa \
+            "https://openpolicyagent.org/downloads/${OPA_VERSION}/opa_linux_amd64_static"
+          chmod +x /usr/local/bin/opa
+          opa version
 
-      - name: Format check
-        run: opa fmt -d --fail policies/
+      - name: Run canonical strict checks, tests, self-check, and build
+        run: make -C ../agentos-policy OPA=opa verify build
 
-      - name: Compile check
-        run: opa check --strict policies/
-
-      - name: Unit tests
-        run: opa test policies/ tests/ -v --coverage
-
-      - name: Build bundle
-        run: opa build -b policies/ -o bundle.tar.gz --entrypoint mcp/auth/decision
-
-      - name: Install cloud CLIs (publish only)
-        # Runner image ships none of the cloud CLIs; install all three so the
-        # upload step works against any STORAGE_BACKEND (aws/garage/azure/gcp).
-        # Publishing is opt-in: set repo Actions variable BUNDLE_PUBLISH=true plus
-        # the backend secrets/vars. Without it, CI validates policies only (green).
-        if: ${{ gitea.ref == 'refs/heads/main' && gitea.event_name == 'push' && vars.BUNDLE_PUBLISH == 'true' }}
-        run: |
-          if ! command -v aws >/dev/null 2>&1; then
-            command -v unzip >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y unzip; }
-            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
-            unzip -q awscliv2.zip
-            sudo ./aws/install --update
-          fi
-          command -v az >/dev/null 2>&1 || curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
-          if ! command -v gcloud >/dev/null 2>&1; then
-            curl -sSL https://sdk.cloud.google.com | bash -s -- --disable-prompts --install-dir="$HOME"
-            echo "$HOME/google-cloud-sdk/bin" >> "$GITHUB_PATH"
-          fi
-
-      - name: Upload bundle (publish only)
-        if: ${{ gitea.ref == 'refs/heads/main' && gitea.event_name == 'push' && vars.BUNDLE_PUBLISH == 'true' }}
+      - name: Validate the Sentry Compose consumer
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.GARAGE_ACCESS_KEY }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.GARAGE_SECRET_KEY }}
-          AWS_ENDPOINT_URL: ${{ vars.GARAGE_S3_PUBLIC_URL }}
-          AWS_REGION: garage
-          BUNDLE_BUCKET: ${{ vars.BUNDLE_BUCKET }}
-          BUNDLE_UPLOAD_OPTIONAL: "true"
-        run: |
-          chmod +x scripts/upload-bundle.sh
-          STORAGE_BACKEND=garage SHA="${{ gitea.sha }}" ./scripts/upload-bundle.sh bundle.tar.gz "${{ gitea.sha }}"
+          GATEWAY_API_TOKEN: ci-placeholder
+          AGENTOS_POLICY_DIR: ../agentos-policy
+        run: docker compose config --quiet

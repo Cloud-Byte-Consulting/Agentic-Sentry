@@ -1,17 +1,9 @@
-services:
-  - name: bundle-storage
-    url: http://garage:3900
-    credentials:
-      s3:
-        environment_credentials: {}
-
-bundles:
-  mcp-auth:
-    service: bundle-storage
-    resource: agentic-sentry-policies/bundles/mcp-auth/latest/bundle.tar.gz
-    persist: true
-    polling:
-      min_delay_seconds: 10
-      max_delay_seconds: 30
-
-# ponytail: dev uses Policy API via mounted rego; enable bundle after CI upload to Garage
+# Production OPA bundle polling template.
+#
+# Do not point a deployment at a mutable `latest` object. Configure the service
+# URL and resource for the exact release named by ../agentos-policy.lock, verify
+# the release checksum before promotion, and then enable this file in the OPA
+# deployment manifest. Local Compose loads the canonical checkout directly and
+# intentionally does not use this template.
+services: []
+bundles: {}

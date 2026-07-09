@@ -1,37 +1,21 @@
 services:
-  garage:
-    image: dxflrs/garage:v2.2.0
-    command: /garage server --single-node --default-bucket
-    environment:
-      GARAGE_DEFAULT_ACCESS_KEY: garage-dev-key
-      GARAGE_DEFAULT_SECRET_KEY: garage-dev-secret-change-me-in-prod
-      GARAGE_DEFAULT_BUCKET: agentic-sentry-policies
-    ports:
-      - "3900:3900"
-    volumes:
-      - ./deploy/garage.toml:/etc/garage.toml:ro
-      - garage_meta:/var/lib/garage/meta
-      - garage_data:/var/lib/garage/data
-
   opa:
     image: openpolicyagent/opa:1.17.1
     command:
       - run
       - --server
       - --addr=0.0.0.0:8181
-      - --config-file=/config/opa-config.yaml
-    environment:
-      AWS_ACCESS_KEY_ID: garage-dev-key
-      AWS_SECRET_ACCESS_KEY: garage-dev-secret-change-me-in-prod
-      AWS_REGION: garage
+      - /policies
+      - /policy-data/data.json
     ports:
       - "8181:8181"
     volumes:
-      - ./deploy/opa-config.yaml:/config/opa-config.yaml:ro
-      - ./mcp-policies/policies:/policies:ro
-    depends_on:
-      - garage
-    # ponytail: dev loads policy via Policy API mount; bundle polling when bundle uploaded
+      # agentos-policy is the only editable Rego source. Override this path when
+      # the canonical checkout is not a sibling of Agentic-Sentry.
+      - ${AGENTOS_POLICY_DIR:-../agentos-policy}/policies:/policies:ro
+      - ${AGENTOS_POLICY_DIR:-../agentos-policy}/templates/financial:/policy-data:ro
+    # Production deployments replace the local mounts with a checksum-verified,
+    # immutable agentos-policy release bundle.
 
   discovery:
     build:
@@ -50,8 +34,14 @@ services:
       # When OIDC_PROVIDERS is set, this static token is ignored unless
       # GATEWAY_ALLOW_STATIC_TOKEN=true (see internal/auth/config.go).
       GATEWAY_API_TOKEN: ${GATEWAY_API_TOKEN:?set me}
+      GATEWAY_STATIC_SUBJECT_ID: ${GATEWAY_STATIC_SUBJECT_ID:-}
+      GATEWAY_STATIC_SUBJECT_EMAIL: ${GATEWAY_STATIC_SUBJECT_EMAIL:-}
+      GATEWAY_APPROVAL_LOG: ${GATEWAY_APPROVAL_LOG:-}
+      GATEWAY_APPROVAL_SUPERVISOR_TOKEN: ${GATEWAY_APPROVAL_SUPERVISOR_TOKEN:-}
+      GATEWAY_APPROVAL_SUPERVISOR_ID: ${GATEWAY_APPROVAL_SUPERVISOR_ID:-}
       GATEWAY_ALLOW_STATIC_TOKEN: ${GATEWAY_ALLOW_STATIC_TOKEN:-}
       GATEWAY_ADDR: 0.0.0.0:8080
+      GATEWAY_TRISTATE_HTTP: ${GATEWAY_TRISTATE_HTTP:-false}
       OPA_URL: http://opa:8181/v1/data/mcp/auth/decision
       GATEWAY_ALLOWED_ORIGINS: http://localhost,http://127.0.0.1
       ARD_MCP_URL: http://discovery:3009/mcp
@@ -76,10 +66,8 @@ services:
       OPA_BASE_URL: http://opa:8181
     ports:
       - "8080:8080"
+    volumes:
+      - ./logs:/logs
     depends_on:
       - opa
       - discovery
-
-volumes:
-  garage_meta:
-  garage_data:
