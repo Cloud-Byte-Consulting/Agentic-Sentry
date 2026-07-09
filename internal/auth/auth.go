@@ -23,9 +23,10 @@ type Subject struct {
 // The static token is honored only when OIDC is unset or when it survived the
 // GATEWAY_ALLOW_STATIC_TOKEN gate in LoadFromEnv (empty here = disabled).
 type Authenticator struct {
-	providers   []validatedProvider
-	staticToken string
-	oidcEnabled bool
+	providers     []validatedProvider
+	staticToken   string
+	staticSubject *Subject
+	oidcEnabled   bool
 }
 
 type validatedProvider struct {
@@ -40,6 +41,13 @@ func New(configs []ProviderConfig, staticToken string) (*Authenticator, error) {
 	a := &Authenticator{
 		staticToken: staticToken,
 		oidcEnabled: len(configs) > 0,
+	}
+	if subjectID := strings.TrimSpace(os.Getenv("GATEWAY_STATIC_SUBJECT_ID")); subjectID != "" {
+		a.staticSubject = &Subject{
+			SubjectID:    subjectID,
+			SubjectEmail: strings.TrimSpace(os.Getenv("GATEWAY_STATIC_SUBJECT_EMAIL")),
+			Provider:     "static",
+		}
 	}
 	for _, cfg := range configs {
 		jwksURL := cfg.JWKSURL
@@ -67,7 +75,7 @@ func New(configs []ProviderConfig, staticToken string) (*Authenticator, error) {
 // Authenticate checks Authorization / X-API-Key. Returns subject when JWT validated.
 func (a *Authenticator) Authenticate(r *http.Request) (*Subject, bool) {
 	if StaticMatch(a.staticToken, r.Header.Get("X-API-Key")) {
-		return nil, true
+		return a.staticSubject, true
 	}
 
 	auth := r.Header.Get("Authorization")
@@ -81,7 +89,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (*Subject, bool) {
 
 	// Static bearer fallback — skip JWT path when token matches (constant-time).
 	if StaticMatch(a.staticToken, tokenStr) {
-		return nil, true
+		return a.staticSubject, true
 	}
 	if !a.oidcEnabled {
 		return nil, false

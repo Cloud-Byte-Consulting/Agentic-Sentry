@@ -25,7 +25,8 @@ Agentic Sentry is the **MCP policy gateway** of the Open Engine platform — OID
 * [Production Operations](docs/production.md) — Auth, TLS, observability, rollback
 * [Container images](docs/container-images.md) — Build, tag, push gateway and discovery images
 * [TrueNAS + Gitea hosting](docs/hosting-truenas-gitea.md) — Tailscale, act_runner, Garage bundles, ARD discovery
-* [mcp-policies/](mcp-policies/) — Rego policies, tests, and CI/CD workflows
+* [agentos-policy](https://github.com/Cloud-Byte-Consulting/agentos-policy) — canonical Rego source, tests, data, and Gitea release workflow
+* [agentos-policy.lock](agentos-policy.lock) — exact consumer revision and digest
 
 ---
 
@@ -33,19 +34,20 @@ Agentic Sentry is the **MCP policy gateway** of the Open Engine platform — OID
 
 ```mermaid
 flowchart TB
-    subgraph policyCI [Policy CI]
+    subgraph policyCI [agentos-policy CI]
         Gitea[Gitea Actions]
         ActRunner[act_runner]
         Gitea -->|"push main"| ActRunner
         ActRunner -->|"opa test + build"| BundleArtifact[bundle.tar.gz]
     end
 
-    BundleArtifact -->|"aws s3 cp"| Garage[(Garage S3 :3900)]
+    BundleArtifact -->|"pinned release publish"| GiteaRelease[(Gitea release)]
+    GiteaRelease -->|"promote"| Garage[(Garage S3 :3900)]
     Garage -->|"poll 10-30s"| OPA[OPA :8181]
 
     Agent[AI Agent] <-->|"Streamable HTTP POST /mcp"| Gateway[Gateway Go :8080]
     Gateway -->|"POST /decision"| OPA
-    OPA -->|"allow / deny"| Gateway
+    OPA -->|"allow / require_approval / deny"| Gateway
     Gateway -->|"proxy tools/call on allow"| ARD[ARD Discovery :3009/mcp]
 ```
 
@@ -64,20 +66,23 @@ flowchart TB
 ### Run the stack
 
 ```bash
-docker compose up --build
+# Canonical checkouts are siblings in the CBC workspace.
+sh scripts/verify-agentos-policy-pin.sh ../agentos-policy
+GATEWAY_API_TOKEN=dev-token-change-me docker compose up --build
 ```
 
-### Load policy (dev)
+For attributable local audit records, also set `GATEWAY_STATIC_SUBJECT_ID` and
+optionally `GATEWAY_STATIC_SUBJECT_EMAIL`. Production deployments use OIDC;
+the configured static subject exists only for local/demo token authentication.
+
+If the canonical checkout is elsewhere, set `AGENTOS_POLICY_DIR` to its absolute
+path. Compose loads the locked repository's policy and financial scenario data
+at OPA startup; Sentry contains no editable policy copy.
+
+### Verify and build the policy
 
 ```bash
-curl -X PUT --data-binary @mcp-policies/policies/mcp_auth.rego \
-  http://localhost:8181/v1/policies/mcp_auth
-```
-
-### Run policy tests
-
-```bash
-cd mcp-policies && opa test policies/ tests/ -v
+make -C ../agentos-policy verify build
 ```
 
 ### Smoke test
@@ -95,8 +100,14 @@ GATEWAY_API_TOKEN=dev-token-change-me go run ./cmd/gateway
 
 Clients connect to `http://127.0.0.1:8080/mcp` with `Authorization: Bearer <token>` (static dev token or OIDC JWT — see [authentication-oidc.md](docs/authentication-oidc.md)).
 
+By default, policy denials use the MCP-compatible JSON-RPC error response over
+HTTP 200. Set `GATEWAY_TRISTATE_HTTP=true` to expose policy verdicts at the HTTP
+transport boundary: `deny` returns 403 and `require_approval` returns 428. Both
+responses remain fail-closed and never invoke the backend tool.
+
 ---
 
 ## Project Status
 
-v1 delivers: Streamable HTTP gateway, OPA sidecar integration, policy bundle CI scaffolding, and Docker Compose reference deployment. Backend MCP proxy and SSE streaming are planned for v2.
+v1 delivers: Streamable HTTP gateway, OPA sidecar integration, canonical
+`agentos-policy` consumption, and a Docker Compose reference deployment.

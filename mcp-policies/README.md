@@ -1,35 +1,17 @@
-# MCP Policy Bundle
+# Policy source moved
 
-Rego policies for Agentic Sentry, built and published as OPA bundles.
+Agentic Sentry no longer owns or vendors an independently editable Rego policy.
+The canonical source, tests, financial scenario data, and release workflow live
+in [`Cloud-Byte-Consulting/agentos-policy`](https://github.com/Cloud-Byte-Consulting/agentos-policy).
 
-## Layout
+The exact consumer revision and policy digest are recorded in
+[`../agentos-policy.lock`](../agentos-policy.lock). Local Compose mounts a clone
+of that repository directly. Gitea CI checks out the locked revision and rejects
+revision or digest drift before running the canonical verification suite.
 
-- `policies/mcp_auth.rego` — authorization rules (`mcp.auth` package)
-- `tests/mcp_auth_test.rego` — `opa test` regression suite
+To update the policy dependency:
 
-## Local development
-
-```bash
-# Install OPA v1.17.1, then:
-./scripts/build-bundle.sh
-```
-
-## CI/CD
-
-| Platform | Workflow | Storage |
-|----------|----------|---------|
-| GitHub | `.github/workflows/policy-ci.yml` | AWS S3 (`aws s3 cp`) |
-| Gitea | `.gitea/workflows/policy-ci.yml` | Garage (`aws s3 cp --endpoint-url`) |
-
-On push to `main`, CI uploads:
-
-- `bundles/mcp-auth/<sha>/bundle.tar.gz` (immutable)
-- `bundles/mcp-auth/latest/bundle.tar.gz` (pointer)
-
-## Secrets
-
-**GitHub:** `BUNDLE_UPLOAD_AWS_KEY_ID`, `BUNDLE_UPLOAD_AWS_SECRET`; vars `BUNDLE_BUCKET`, `BUNDLE_AWS_REGION`
-
-**Gitea:** `GARAGE_ACCESS_KEY`, `GARAGE_SECRET_KEY`; vars `GARAGE_S3_PUBLIC_URL`, `BUNDLE_BUCKET`
-
-See [ADR-0001](../docs/adr-0001-mcp-router-opa-server.md) section C.
+1. Tag and publish a verified `agentos-policy` release.
+2. Update `agentos-policy.lock` to the release commit and digest.
+3. Run `scripts/verify-agentos-policy-pin.sh /path/to/agentos-policy`.
+4. Run the Sentry gateway tests and the AgentOS demo examiner flow.
