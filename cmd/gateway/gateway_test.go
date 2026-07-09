@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/cloud-byte-consulting/agentic-sentry/internal/approval"
 	"github.com/cloud-byte-consulting/agentic-sentry/internal/auth"
 	"github.com/cloud-byte-consulting/agentic-sentry/internal/proxy"
 )
@@ -222,6 +223,129 @@ func TestHandleToolsCall_TristateHTTP428(t *testing.T) {
 	}
 	if line.Verdict != "require_approval" {
 		t.Errorf("verdict = %q, want require_approval", line.Verdict)
+	}
+}
+
+func TestHandleToolsCall_ApprovalResumeIsBoundAndOneTime(t *testing.T) {
+	var backendCalls atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		backendCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":["approved"]}}`))
+	}))
+	defer backend.Close()
+
+	opa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"verdict":"require_approval","reason":"minimum necessary"}}`))
+	}))
+	defer opa.Close()
+
+	store, err := approval.NewStore(filepath.Join(t.TempDir(), "ask_receipts.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPA_URL", opa.URL)
+	t.Setenv("GATEWAY_TRISTATE_HTTP", "true")
+	t.Setenv("MCP_BACKENDS", `[{"name":"member-assistant","url":"`+backend.URL+`"}]`)
+	t.Setenv("ARD_MCP_URL", "")
+	proxy.LoadRegistry()
+
+	params := toolsCallParams{
+		Name:      "member-assistant.get_member_account",
+		Arguments: map[string]any{"member_id": "M-1001"},
+		Meta:      toolsCallMeta{TaskRef: "CLO-112"},
+	}
+	encoded, _ := json.Marshal(params)
+	req := jsonRPCRequest{JSONRPC: "2.0", ID: json.RawMessage(`9`), Method: "tools/call", Params: encoded}
+	subject := &auth.Subject{SubjectID: "associate-1", Provider: "static"}
+
+	resp, status := handleToolsCallWithApprovals(req, "session-1", subject, store)
+	if status != http.StatusPreconditionRequired || resp.Error == nil {
+		t.Fatalf("initial response = status %d, %+v", status, resp)
+	}
+	data, ok := resp.Error.Data.(map[string]any)
+	if !ok {
+		t.Fatalf("approval error data = %#v", resp.Error.Data)
+	}
+	approvalID, _ := data["approval_id"].(string)
+	if approvalID == "" {
+		t.Fatalf("approval id missing from %#v", data)
+	}
+	if got := backendCalls.Load(); got != 0 {
+		t.Fatalf("backend calls before approval = %d", got)
+	}
+	pending, ok := store.Get(approvalID)
+	if !ok || pending.Status != approval.StatusPending {
+		t.Fatalf("pending record = %+v, ok=%v", pending, ok)
+	}
+
+	_, err = store.Resolve(approvalID, approval.Resolution{
+		Decision:   approval.DecisionApprove,
+		ApproverID: "supervisor-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	params.Meta.ApprovalID = approvalID
+	encoded, _ = json.Marshal(params)
+	req.Params = encoded
+	resp, status = handleToolsCallWithApprovals(req, "session-1", subject, store)
+	if status != http.StatusOK || resp.Error != nil {
+		t.Fatalf("approved response = status %d, %+v", status, resp)
+	}
+	if got := backendCalls.Load(); got != 1 {
+		t.Fatalf("backend calls after approval = %d, want 1", got)
+	}
+
+	resp, status = handleToolsCallWithApprovals(req, "session-1", subject, store)
+	if status != http.StatusForbidden || resp.Error == nil {
+		t.Fatalf("replay response = status %d, %+v", status, resp)
+	}
+	if got := backendCalls.Load(); got != 1 {
+		t.Fatalf("backend calls after replay = %d, want 1", got)
+	}
+}
+
+func TestHandleToolsCall_ApprovalCannotAuthorizeChangedArguments(t *testing.T) {
+	opa := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"result":{"verdict":"require_approval","reason":"minimum necessary"}}`))
+	}))
+	defer opa.Close()
+	store, err := approval.NewStore(filepath.Join(t.TempDir(), "ask_receipts.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPA_URL", opa.URL)
+	t.Setenv("GATEWAY_TRISTATE_HTTP", "true")
+
+	params := toolsCallParams{
+		Name:      "member-assistant.get_member_account",
+		Arguments: map[string]any{"member_id": "M-1001"},
+		Meta:      toolsCallMeta{TaskRef: "CLO-112"},
+	}
+	encoded, _ := json.Marshal(params)
+	req := jsonRPCRequest{JSONRPC: "2.0", ID: json.RawMessage(`10`), Method: "tools/call", Params: encoded}
+	subject := &auth.Subject{SubjectID: "associate-1"}
+	resp, _ := handleToolsCallWithApprovals(req, "session-1", subject, store)
+	data := resp.Error.Data.(map[string]any)
+	approvalID := data["approval_id"].(string)
+	_, err = store.Resolve(approvalID, approval.Resolution{
+		Decision:   approval.DecisionApprove,
+		ApproverID: "supervisor-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	params.Arguments["member_id"] = "M-9999"
+	params.Meta.ApprovalID = approvalID
+	encoded, _ = json.Marshal(params)
+	req.Params = encoded
+	resp, status := handleToolsCallWithApprovals(req, "session-1", subject, store)
+	if status != http.StatusForbidden || resp.Error == nil {
+		t.Fatalf("changed-arguments response = status %d, %+v", status, resp)
 	}
 }
 

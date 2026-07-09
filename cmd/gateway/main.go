@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cloud-byte-consulting/agentic-sentry/internal/admin"
+	"github.com/cloud-byte-consulting/agentic-sentry/internal/approval"
 	"github.com/cloud-byte-consulting/agentic-sentry/internal/auth"
 	"github.com/cloud-byte-consulting/agentic-sentry/internal/proxy"
 )
@@ -42,6 +43,7 @@ type jsonRPCResponse struct {
 type jsonRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 type opaInput struct {
@@ -70,7 +72,8 @@ type toolsCallParams struct {
 }
 
 type toolsCallMeta struct {
-	TaskRef string `json:"task_ref,omitempty"`
+	TaskRef    string `json:"task_ref,omitempty"`
+	ApprovalID string `json:"approval_id,omitempty"`
 }
 
 func main() {
@@ -90,6 +93,23 @@ func main() {
 	}
 	proxy.LoadRegistry()
 	log.Printf("backend registry: %d server(s)", len(proxy.Backends()))
+	var approvalStore *approval.Store
+	var approvalHandler *approval.Handler
+	if receiptPath := strings.TrimSpace(os.Getenv("GATEWAY_APPROVAL_LOG")); receiptPath != "" {
+		approvalStore, err = approval.NewStore(receiptPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		approvalHandler, err = approval.NewHandler(
+			approvalStore,
+			os.Getenv("GATEWAY_APPROVAL_SUPERVISOR_TOKEN"),
+			os.Getenv("GATEWAY_APPROVAL_SUPERVISOR_ID"),
+		)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("durable approval API enabled (%s)", receiptPath)
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -97,7 +117,7 @@ func main() {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
-		handleMCP(w, r, authenticator)
+		handleMCPWithApprovals(w, r, authenticator, approvalStore)
 	})
 	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, r *http.Request) {
 		handleMCPStream(w, r, authenticator)
@@ -108,6 +128,7 @@ func main() {
 		log.Fatal(err)
 	}
 	admin.Register(mux, adminHandler)
+	approval.Register(mux, approvalHandler)
 	if adminHandler != nil {
 		log.Print("entra bootstrap admin API enabled")
 	}
@@ -127,6 +148,15 @@ func main() {
 }
 
 func handleMCP(w http.ResponseWriter, r *http.Request, authenticator *auth.Authenticator) {
+	handleMCPWithApprovals(w, r, authenticator, nil)
+}
+
+func handleMCPWithApprovals(
+	w http.ResponseWriter,
+	r *http.Request,
+	authenticator *auth.Authenticator,
+	approvals *approval.Store,
+) {
 	subject, ok := authenticator.Authenticate(r)
 	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -177,7 +207,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request, authenticator *auth.Authe
 		return
 	}
 
-	resp, status := dispatch(req, sessionID, subject)
+	resp, status := dispatchWithApprovals(req, sessionID, subject, approvals)
 	w.Header().Set("Content-Type", "application/json")
 	if req.Method == "initialize" && sessionID == "" {
 		minted := newSessionID()
@@ -189,6 +219,15 @@ func handleMCP(w http.ResponseWriter, r *http.Request, authenticator *auth.Authe
 }
 
 func dispatch(req jsonRPCRequest, sessionID string, subject *auth.Subject) (jsonRPCResponse, int) {
+	return dispatchWithApprovals(req, sessionID, subject, nil)
+}
+
+func dispatchWithApprovals(
+	req jsonRPCRequest,
+	sessionID string,
+	subject *auth.Subject,
+	approvals *approval.Store,
+) (jsonRPCResponse, int) {
 	switch req.Method {
 	case "initialize":
 		return jsonRPCResponse{
@@ -206,7 +245,7 @@ func dispatch(req jsonRPCRequest, sessionID string, subject *auth.Subject) (json
 	case "tools/list":
 		return handleToolsList(req, sessionID)
 	case "tools/call":
-		return handleToolsCall(req, sessionID, subject)
+		return handleToolsCallWithApprovals(req, sessionID, subject, approvals)
 	default:
 		return jsonRPCResponse{
 			JSONRPC: "2.0",
@@ -217,6 +256,15 @@ func dispatch(req jsonRPCRequest, sessionID string, subject *auth.Subject) (json
 }
 
 func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject) (jsonRPCResponse, int) {
+	return handleToolsCallWithApprovals(req, sessionID, subject, nil)
+}
+
+func handleToolsCallWithApprovals(
+	req jsonRPCRequest,
+	sessionID string,
+	subject *auth.Subject,
+	approvals *approval.Store,
+) (jsonRPCResponse, int) {
 	var params toolsCallParams
 	if err := json.Unmarshal(req.Params, &params); err != nil {
 		return jsonRPCResponse{
@@ -255,6 +303,49 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 	// tools/call. Preserve OPA's true tri-state verdict even though both deny and
 	// require_approval prevent backend execution at this gateway boundary.
 	emitDecisionLog("mcp", taskRef, sessionID, subjectID, serverName, toolName, decision.Verdict, decision.Reason)
+	if decision.Verdict == "require_approval" && approvals != nil {
+		approvalRequest := approval.Request{
+			TaskRef: taskRef, SessionID: sessionID, SubjectID: subjectID,
+			ServerName: serverName, ToolName: toolName,
+			Arguments: params.Arguments, Reason: decision.Reason,
+		}
+		fingerprint, fingerprintErr := approval.Fingerprint(approvalRequest)
+		if fingerprintErr != nil {
+			return approvalErrorResponse(req.ID, -32000, "approval fingerprint failed", nil), http.StatusInternalServerError
+		}
+		approvalID := strings.TrimSpace(params.Meta.ApprovalID)
+		if approvalID == "" {
+			record, requestErr := approvals.Request(approvalRequest)
+			if requestErr != nil {
+				return approvalErrorResponse(req.ID, -32000, "approval persistence failed", nil), http.StatusInternalServerError
+			}
+			return approvalErrorResponse(
+				req.ID, -32004, decision.Reason,
+				map[string]any{"approval_id": record.ID, "status": record.Status},
+			), http.StatusPreconditionRequired
+		}
+
+		record, found := approvals.Get(approvalID)
+		if !found || record.Fingerprint != fingerprint {
+			return approvalErrorResponse(req.ID, -32005, "approval does not match this request", nil), http.StatusForbidden
+		}
+		switch record.Status {
+		case approval.StatusPending:
+			return approvalErrorResponse(
+				req.ID, -32004, decision.Reason,
+				map[string]any{"approval_id": record.ID, "status": record.Status},
+			), http.StatusPreconditionRequired
+		case approval.StatusApproved:
+			if consumeErr := approvals.Consume(approvalID, fingerprint); consumeErr != nil {
+				return approvalErrorResponse(req.ID, -32005, "approval could not be consumed", nil), http.StatusForbidden
+			}
+			decision.Allow = true
+		case approval.StatusDenied, approval.StatusConsumed:
+			return approvalErrorResponse(req.ID, -32005, "approval denied or already used", nil), http.StatusForbidden
+		default:
+			return approvalErrorResponse(req.ID, -32005, "invalid approval state", nil), http.StatusForbidden
+		}
+	}
 	if !decision.Allow {
 		errorCode := -32001
 		if decision.Verdict == "require_approval" && tristateHTTP() {
@@ -285,6 +376,12 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 		fwdParams = map[string]any{}
 	}
 	fwdParams["name"] = toolName
+	if metadata, ok := fwdParams["_meta"].(map[string]any); ok {
+		delete(metadata, "approval_id")
+		if len(metadata) == 0 {
+			delete(fwdParams, "_meta")
+		}
+	}
 	strippedParams, _ := json.Marshal(fwdParams)
 	forwardBody, _ := json.Marshal(jsonRPCRequest{
 		JSONRPC: "2.0",
@@ -316,6 +413,14 @@ func handleToolsCall(req jsonRPCRequest, sessionID string, subject *auth.Subject
 	upstream.JSONRPC = "2.0"
 	upstream.ID = req.ID
 	return upstream, http.StatusOK
+}
+
+func approvalErrorResponse(id json.RawMessage, code int, message string, data any) jsonRPCResponse {
+	return jsonRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &jsonRPCError{Code: code, Message: message, Data: data},
+	}
 }
 
 // handleToolsList aggregates tools/list across every registered backend, namespacing

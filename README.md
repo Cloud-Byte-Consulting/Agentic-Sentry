@@ -105,6 +105,25 @@ HTTP 200. Set `GATEWAY_TRISTATE_HTTP=true` to expose policy verdicts at the HTTP
 transport boundary: `deny` returns 403 and `require_approval` returns 428. Both
 responses remain fail-closed and never invoke the backend tool.
 
+### Durable approval and resume
+
+Set all three variables to enable server-side ASK persistence:
+
+```bash
+GATEWAY_APPROVAL_LOG=/logs/ask_receipts.jsonl
+GATEWAY_APPROVAL_SUPERVISOR_TOKEN=<separate-supervisor-secret>
+GATEWAY_APPROVAL_SUPERVISOR_ID=<stable-supervisor-id>
+```
+
+A `require_approval` response includes `error.data.approval_id`. A supervisor
+reads `GET /v1/approvals/{id}` and resolves it with
+`POST /v1/approvals/{id}/resolve` plus `{"decision":"approve"}` or `deny`,
+using the separate supervisor bearer token. The client retries the identical
+tool call with `_meta.approval_id`. Approval is bound to the exact task,
+session, subject, server, tool, and arguments; it is consumed once. Changed
+arguments and replay attempts fail with 403. Every state transition is fsynced
+to the JSONL receipt log and reconstructed after restart.
+
 ---
 
 ## Project Status
