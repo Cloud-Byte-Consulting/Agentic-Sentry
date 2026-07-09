@@ -28,7 +28,10 @@ jobs:
         run: |
           revision=$(sed -n 's/^revision=//p' agentos-policy.lock)
           test -n "$revision"
-          git clone --filter=blob:none --no-checkout \
+          auth_header=$(git config --local --get-regexp '^http\..*\.extraheader$' \
+            | sed -n '1s/^[^ ]* //p')
+          test -n "$auth_header"
+          git -c http.extraheader="$auth_header" clone --filter=blob:none --no-checkout \
             "${{ gitea.server_url }}/Cloud-Byte-Consulting/agentos-policy.git" \
             ../agentos-policy
           git -C ../agentos-policy checkout --detach "$revision"
