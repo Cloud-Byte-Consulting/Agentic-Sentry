@@ -25,14 +25,22 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Check out locked agentos-policy from the Gitea mirror
+        env:
+          DEPLOY_KEY: ${{ secrets.AGENTOS_POLICY_READ_KEY }}
         run: |
           revision=$(sed -n 's/^revision=//p' agentos-policy.lock)
           test -n "$revision"
-          auth_header=$(git config --local --get-regexp '^http\..*\.extraheader$' \
-            | sed -n '1s/^[^ ]* //p')
-          test -n "$auth_header"
-          git -c http.extraheader="$auth_header" clone --filter=blob:none --no-checkout \
-            "${{ gitea.server_url }}/Cloud-Byte-Consulting/agentos-policy.git" \
+          test -n "$DEPLOY_KEY"
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -p 30009 truenas-scale-1.tail5a208d.ts.net \
+            > ~/.ssh/known_hosts 2>/dev/null
+          fingerprint=$(ssh-keygen -lf ~/.ssh/known_hosts -E sha256 | awk '{print $2}')
+          test "$fingerprint" = \
+            "SHA256:m9N7Y6GIG3KqOleZE3pvY+hj+xs/v3JMm0QZkf1jixE"
+          git clone --filter=blob:none --no-checkout \
+            "ssh://git@truenas-scale-1.tail5a208d.ts.net:30009/Cloud-Byte-Consulting/agentos-policy.git" \
             ../agentos-policy
           git -C ../agentos-policy checkout --detach "$revision"
 
