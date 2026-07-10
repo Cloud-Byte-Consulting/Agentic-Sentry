@@ -19,7 +19,7 @@ func TestRuntimeImageDeclaresNonRootUser(t *testing.T) {
 	if len(user) != 2 {
 		t.Fatal("final image must declare USER so Kubernetes can enforce runAsNonRoot")
 	}
-	if user[1] == "root" || user[1] == "0" {
-		t.Fatalf("final image USER = %q, want non-root", user[1])
+	if !regexp.MustCompile(`^[1-9][0-9]*:[1-9][0-9]*$`).MatchString(user[1]) {
+		t.Fatalf("final image USER = %q, want numeric non-root UID:GID", user[1])
 	}
 }
