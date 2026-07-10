@@ -15,7 +15,7 @@ name: Build & Deploy
 
 on:
   push:
-    branches: [main]
+    branches: [main, "codex/**"]
     tags: ["v*"]
   pull_request:
 
@@ -28,6 +28,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Run gateway tests
+        run: go test ./...
 
       - name: Compute tags
         id: meta
